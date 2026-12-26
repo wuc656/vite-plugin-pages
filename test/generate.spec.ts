@@ -1,5 +1,8 @@
+import type { VueRoute } from '../src/resolvers/vue'
+import { slash } from '@antfu/utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
 import { PageContext } from '../src/context'
-import { slash } from '../src/utils'
 
 const sensitivity = process.platform === 'win32'
   ? 'base'
@@ -166,5 +169,77 @@ describe('generate routes', () => {
 
     const routes = await ctx.resolveRoutes()
     expect(routes).toMatchSnapshot('client code')
+  })
+
+  it('resolves root and nested Vue catch-all params with optional matching and index precedence', async () => {
+    const ctx = new PageContext({
+      dirs: 'examples/vue/src/pages',
+    })
+    await ctx.searchGlob()
+
+    const routes = await ctx.options.resolver.getComputedRoutes(ctx) as VueRoute[]
+
+    const rootCatchAll = routes.find(route => route.name === 'all')
+    const nestedCatchAll = routes.find(route => route.name === 'blog-today-all')
+    const rootIndex = routes.find(route => route.name === 'homepage')
+    const nestedIndex = routes.find(route => route.name === 'blog-today')
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: rootCatchAll!.path!,
+          name: rootCatchAll!.name,
+          component: {},
+        },
+        {
+          path: nestedCatchAll!.path!,
+          name: nestedCatchAll!.name,
+          component: {},
+        },
+      ],
+    })
+
+    expect(router.resolve('/install').name).toBe('all')
+    expect(router.resolve('/install').params).toEqual({
+      all: ['install'],
+    })
+    expect(router.resolve('/install/setup').name).toBe('all')
+    expect(router.resolve('/install/setup').params).toEqual({
+      all: ['install', 'setup'],
+    })
+    expect(router.resolve('/blog/today/install').name).toBe('blog-today-all')
+    expect(router.resolve('/blog/today/install').params).toEqual({
+      all: ['install'],
+    })
+    expect(router.resolve('/blog/today/install/setup').name).toBe('blog-today-all')
+    expect(router.resolve('/blog/today/install/setup').params).toEqual({
+      all: ['install', 'setup'],
+    })
+    expect(router.resolve('/').name).toBe('all')
+    expect(router.resolve('/').params).toEqual({})
+    expect(router.resolve('/blog/today').name).toBe('blog-today-all')
+    expect(router.resolve('/blog/today').params).toEqual({})
+
+    expect(rootCatchAll?.path).toBe('/:all(.*)*')
+    expect(nestedCatchAll?.path).toBe('/blog/today/:all(.*)*')
+    expect(rootIndex?.path).toBe('/')
+    expect(nestedIndex?.path).toBe('/blog/today')
+
+    router.addRoute({
+      path: rootIndex!.path!,
+      name: rootIndex!.name,
+      component: {},
+    })
+    router.addRoute({
+      path: nestedIndex!.path!,
+      name: nestedIndex!.name,
+      component: {},
+    })
+
+    expect(router.resolve('/').name).toBe('homepage')
+    expect(router.resolve('/').params).toEqual({})
+    expect(router.resolve('/blog/today').name).toBe('blog-today')
+    expect(router.resolve('/blog/today').params).toEqual({})
   })
 })

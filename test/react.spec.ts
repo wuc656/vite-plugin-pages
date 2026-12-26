@@ -1,7 +1,7 @@
 import type { UserOptions } from '../src/types'
 import { resolve } from 'node:path'
+import { slash } from '@antfu/utils'
 import { PageContext } from '../src/context'
-import { slash } from '../src/utils'
 
 async function getRoutes(filename: string, options: UserOptions = {}) {
   const ctx = new PageContext({

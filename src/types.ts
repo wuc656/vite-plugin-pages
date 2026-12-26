@@ -10,11 +10,6 @@ export type ImportModeResolver = (filepath: string, pluginOptions: ResolvedOptio
 
 export interface ParsedJSX {
   value: string
-  loc: {
-    start: {
-      line: number
-    }
-  }
 }
 
 export type CustomBlock = Record<string, any>
@@ -52,7 +47,7 @@ export interface PageResolver {
   hmr?: {
     added?: (ctx: PageContext, path: string) => Awaitable<void>
     removed?: (ctx: PageContext, path: string) => Awaitable<void>
-    changed?: (ctx: PageContext, path: string) => Awaitable<void>
+    changed?: (ctx: PageContext, path: string) => Awaitable<boolean>
   }
 }
 
@@ -67,11 +62,11 @@ interface Options {
   dirs: string | (string | PageOptions)[]
   /**
    * Valid file extensions for page components.
-   * @default ['vue', 'js']
+   * @default ['vue', 'ts', 'js']
    */
   extensions: string[]
   /**
-   * List of path globs to exclude when resolving pages.
+   * Path globs relative to each page directory. Absolute patterns are not supported.
    */
   exclude: string[]
   /**
@@ -86,7 +81,7 @@ interface Options {
   importPath: 'absolute' | 'relative'
   /**
    * Routing style
-   * @default false
+   * @default 'next'
    */
   routeStyle: 'next' | 'nuxt' | 'remix'
   /**

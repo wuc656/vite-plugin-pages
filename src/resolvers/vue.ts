@@ -1,15 +1,14 @@
 import type { PageContext } from '../context'
 import type { CustomBlock, Optional, PageResolver } from '../types'
-import { dequal } from 'dequal'
-import colors from 'picocolors'
+import { isDeepEqual } from '@antfu/utils'
 
-import { LEADING_SLASH_RE } from '../constants'
 import { getRouteBlock } from '../customBlock'
 import { generateClientCode } from '../stringify'
 import {
   countSlash,
   isCatchAllRoute,
   isDynamicRoute,
+  isEmptyRoutePath,
   normalizeCase,
   normalizeName,
 } from '../utils'
@@ -17,6 +16,7 @@ import {
 export interface VueRouteBase {
   name: string
   path: string
+  alias?: string
   props?: boolean
   component: string
   children?: VueRouteBase[]
@@ -28,23 +28,25 @@ export interface VueRoute extends Omit<Optional<VueRouteBase, 'rawRoute' | 'name
   children?: VueRoute[]
 }
 
+const catchAllChildPathRE = /^\/:[^/]+\(\.\*\)\*$/
+
 function prepareRoutes(
   ctx: PageContext,
   routes: VueRoute[],
   parent?: VueRoute,
 ) {
-  const indexSuffixRE = new RegExp(`${ctx.options.routeNameSeparator}index$`)
   for (const route of routes) {
-    if (route.name)
-      route.name = route.name.replace(indexSuffixRE, '')
-
     if (parent)
-      route.path = route.path?.replace(LEADING_SLASH_RE, '')
+      route.path = route.path?.replace(/^\//, '')
 
-    if (route.children)
+    if (route.children) {
+      const catchAll = route.children.find(child => catchAllChildPathRE.test(child.path))
+      if (catchAll && !route.children.some(child => isEmptyRoutePath(child.path)))
+        catchAll.alias = ''
       route.children = prepareRoutes(ctx, route.children, route)
+    }
 
-    if (route.children?.some(c => c.name === route.name))
+    if (route.children?.find(c => c.name === route.name))
       delete route.name
 
     route.props = true
@@ -52,7 +54,7 @@ function prepareRoutes(
     delete route.rawRoute
 
     if (route.customBlock) {
-      Object.assign(route, route.customBlock || {})
+      Object.assign(route, structuredClone(route.customBlock))
       delete route.customBlock
     }
 
@@ -62,8 +64,21 @@ function prepareRoutes(
   return routes
 }
 
+function assertUniqueRouteNames(routes: VueRoute[], pageFiles: Map<VueRoute, string>, seen = new Map<string, VueRoute>()) {
+  for (const route of routes) {
+    if (route.name !== undefined) {
+      const other = seen.get(route.name)
+      if (other)
+        throw new Error(`[vite-plugin-pages] Duplicate route name "${route.name}" for "${pageFiles.get(other)}" and "${pageFiles.get(route)}". vue-router keeps only one route with a given name. Rename one of the pages, or set a different \`name\` in a <route> block or with \`extendRoute\`.`)
+      seen.set(route.name, route)
+    }
+    if (route.children)
+      assertUniqueRouteNames(route.children, pageFiles, seen)
+  }
+}
+
 async function computeVueRoutes(ctx: PageContext, customBlockMap: Map<string, CustomBlock>): Promise<VueRoute[]> {
-  const { routeStyle, caseSensitive, importPath, routeNameSeparator } = ctx.options
+  const { routeStyle, caseSensitive, routeNameSeparator } = ctx.options
 
   const pageRoutes = [
     ...ctx.pageRouteMap.values(),
@@ -72,17 +87,13 @@ async function computeVueRoutes(ctx: PageContext, customBlockMap: Map<string, Cu
     .sort((a, b) => countSlash(a.route) - countSlash(b.route))
 
   const routes: VueRouteBase[] = []
-
-  // Precompute route path set for O(1) index lookup in nuxt dynamic routes
-  const routePaths = new Set(pageRoutes.map(p => normalizeCase(p.route, caseSensitive)))
+  const pageFiles = new Map<VueRoute, string>()
 
   pageRoutes.forEach((page) => {
     const pathNodes = page.route.split('/')
 
     // add leading slash to component path if not already there
-    const component = importPath === 'relative'
-      ? page.path.replace(ctx.root, '')
-      : page.path
+    const component = ctx.getImportPath(page.path)
     const customBlock = customBlockMap.get(page.path)
 
     const route: VueRouteBase = {
@@ -92,6 +103,7 @@ async function computeVueRoutes(ctx: PageContext, customBlockMap: Map<string, Cu
       customBlock,
       rawRoute: page.route,
     }
+    pageFiles.set(route, page.path)
 
     let parentRoutes = routes
     let dynamicRoute = false
@@ -104,13 +116,22 @@ async function computeVueRoutes(ctx: PageContext, customBlockMap: Map<string, Cu
       const normalizedName = normalizeName(node, isDynamic, nuxtStyle)
       const normalizedPath = normalizeCase(normalizedName, caseSensitive)
       const isIndex = !isDynamic && normalizedPath === 'index'
+      const nameNode = isIndex ? 'index' : normalizedName
 
-      if (isDynamic)
+      if (isDynamic) {
         dynamicRoute = true
+        if (!/^\w+$/.test(normalizedName))
+          throw new Error(`[vite-plugin-pages] Invalid route parameter name "${normalizedName}" in "${page.path}". A parameter name can contain only letters, digits, and underscores.`)
+      }
 
-      route.name += route.name
-        ? `${routeNameSeparator}${normalizedName}`
-        : normalizedName
+      if (!route.name) {
+        route.name = isDynamic && normalizedName === 'index'
+          ? `${routeNameSeparator}index`
+          : nameNode
+      }
+      else if (!isIndex || i < pathNodes.length - 1) {
+        route.name += `${routeNameSeparator}${nameNode}`
+      }
 
       // Check parent exits
       const parent = parentRoutes.find((parent) => {
@@ -132,14 +153,8 @@ async function computeVueRoutes(ctx: PageContext, customBlockMap: Map<string, Cu
       else {
         if (isDynamic) {
           route.path += `/:${normalizedName}`
-          // Catch-all route
           if (isCatchAll) {
-            if (i === 0)
-              // root cache all route include children
-              route.path += '(.*)*'
-            else
-              // nested cache all route not include children
-              route.path += '(.*)'
+            route.path += '(.*)*'
           }
           else if (nuxtStyle && i === pathNodes.length - 1) {
             // we need to search if the folder provide `index.vue`
@@ -147,7 +162,8 @@ async function computeVueRoutes(ctx: PageContext, customBlockMap: Map<string, Cu
               ...pathNodes.slice(0, i),
               'index',
             ].join('/'), caseSensitive)
-            if (!routePaths.has(indexRoute))
+            const isIndexFound = pageRoutes.some(({ route }) => normalizeCase(route, caseSensitive) === indexRoute)
+            if (!isIndexFound)
               route.path += '?'
           }
         }
@@ -165,6 +181,7 @@ async function computeVueRoutes(ctx: PageContext, customBlockMap: Map<string, Cu
   })
 
   let finalRoutes = prepareRoutes(ctx, routes)
+  assertUniqueRouteNames(finalRoutes, pageFiles)
 
   finalRoutes = (await ctx.options.onRoutesGenerated?.(finalRoutes)) || finalRoutes
 
@@ -181,32 +198,45 @@ async function resolveVueRoutes(ctx: PageContext, customBlockMap: Map<string, Cu
 
 export function vueResolver(): PageResolver {
   const customBlockMap = new Map<string, CustomBlock>()
+  const customBlockReadFailed = Symbol('customBlockReadFailed')
 
-  async function checkCustomBlockChange(ctx: PageContext, path: string) {
-    const exitsCustomBlock = customBlockMap.get(path)
-    let customBlock: CustomBlock | undefined
+  async function readCustomBlock(ctx: PageContext, path: string) {
     try {
-      customBlock = await getRouteBlock(path, ctx.options)
+      return await getRouteBlock(path, ctx.options)
     }
-    catch (error: any) {
-      ctx.logger?.error(colors.red(`[vite-plugin-pages] ${error.message}`))
-      return
+    catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : String(error)
+      ctx.logger?.error(`[vite-plugin-pages] ${message}`)
+      return customBlockReadFailed
     }
-    if (!exitsCustomBlock && !customBlock)
+  }
+
+  async function addCustomBlock(ctx: PageContext, path: string) {
+    const customBlock = await readCustomBlock(ctx, path)
+    if (!customBlock || customBlock === customBlockReadFailed)
       return
+
+    ctx.debug.routeBlock('%s new: %O', path, customBlock)
+    customBlockMap.set(path, customBlock)
+  }
+
+  async function refreshCustomBlock(ctx: PageContext, path: string) {
+    const existingCustomBlock = customBlockMap.get(path)
+    const customBlock = await readCustomBlock(ctx, path)
+    if (customBlock === customBlockReadFailed || isDeepEqual(existingCustomBlock, customBlock))
+      return false
 
     if (!customBlock) {
       customBlockMap.delete(path)
       ctx.debug.routeBlock('%s deleted', path)
-      ctx.onUpdate()
-      return
+      return true
     }
-    if (!exitsCustomBlock || !dequal(exitsCustomBlock, customBlock)) {
-      ctx.debug.routeBlock('%s old: %O', path, exitsCustomBlock)
-      ctx.debug.routeBlock('%s new: %O', path, customBlock)
-      customBlockMap.set(path, customBlock)
-      ctx.onUpdate()
-    }
+    ctx.debug.routeBlock('%s old: %O', path, existingCustomBlock)
+    ctx.debug.routeBlock('%s new: %O', path, customBlock)
+    customBlockMap.set(path, customBlock)
+    return true
   }
 
   return {
@@ -223,9 +253,9 @@ export function vueResolver(): PageResolver {
       return computeVueRoutes(ctx, customBlockMap)
     },
     hmr: {
-      added: async (ctx, path) => checkCustomBlockChange(ctx, path),
-      changed: async (ctx, path) => checkCustomBlockChange(ctx, path),
-      removed: async (_ctx, path) => {
+      added: addCustomBlock,
+      changed: refreshCustomBlock,
+      removed: (_ctx, path) => {
         customBlockMap.delete(path)
       },
     },

@@ -1,35 +1,27 @@
-import type { ModuleNode, ViteDevServer } from 'vite'
+import type { DevEnvironment, EnvironmentModuleNode } from 'vite'
 import type { PageOptions, ResolvedOptions } from './types'
-import { resolve, win32 } from 'node:path'
+import { posix, relative, resolve, win32 } from 'node:path'
 import { URLSearchParams } from 'node:url'
-import Debug from 'debug'
-import micromatch from 'micromatch'
+import { slash } from '@antfu/utils'
+import { createDebug } from 'obug'
+import picomatch from 'picomatch'
 
-import { cacheAllRouteRE, dynamicRouteRE, MODULE_ID_VIRTUAL, nuxtCacheAllRouteRE, nuxtDynamicRouteRE, replaceDynamicRouteRE, replaceIndexRE } from './constants'
-
-const slashRE = /\\/g
-
-export function slash(str: string) {
-  return str.replace(slashRE, '/')
-}
-
-export function toArray<T>(value: T | T[] | null | undefined): T[] {
-  if (value == null)
-    return []
-  return Array.isArray(value)
-    ? value
-    : [value]
-}
+import { cacheAllRouteRE, countSlashRE, dynamicRouteRE, MODULE_ID_VIRTUAL, nuxtCacheAllRouteRE, nuxtDynamicRouteRE, replaceDynamicRouteRE, replaceIndexRE } from './constants'
 
 export const debug = {
-  hmr: Debug('vite-plugin-pages:hmr'),
-  routeBlock: Debug('vite-plugin-pages:routeBlock'),
-  options: Debug('vite-plugin-pages:options'),
-  pages: Debug('vite-plugin-pages:pages'),
-  search: Debug('vite-plugin-pages:search'),
-  env: Debug('vite-plugin-pages:env'),
-  cache: Debug('vite-plugin-pages:cache'),
-  resolver: Debug('vite-plugin-pages:resolver'),
+  hmr: createDebug('vite-plugin-pages:hmr'),
+  routeBlock: createDebug('vite-plugin-pages:routeBlock'),
+  options: createDebug('vite-plugin-pages:options'),
+  pages: createDebug('vite-plugin-pages:pages'),
+  search: createDebug('vite-plugin-pages:search'),
+  env: createDebug('vite-plugin-pages:env'),
+  cache: createDebug('vite-plugin-pages:cache'),
+  resolver: createDebug('vite-plugin-pages:resolver'),
+}
+
+export function removePageExtension(path: string, extensions: string[]) {
+  const extension = extensions.find(ext => path.endsWith(`.${ext}`))
+  return extension && path.slice(0, -(extension.length + 1))
 }
 
 export function extsToGlob(extensions: string[]) {
@@ -43,26 +35,46 @@ export function getPagePattern(options: ResolvedOptions, page?: PageOptions) {
 }
 
 export function countSlash(value: string) {
-  let count = 0
-  for (let i = 0; i < value.length; i++) {
-    if (value[i] === '/')
-      count++
+  return (value.match(countSlashRE) || []).length
+}
+
+export function getPageExcludePatterns(exclude: string[]) {
+  return exclude
+    .filter(pattern => pattern && (!pattern.startsWith('!') || pattern.startsWith('!(')))
+    .map((pattern) => {
+      pattern = pattern.replace(/\/$/, '')
+      if (!pattern.endsWith('*'))
+        pattern += '/**'
+      return posix.normalize(pattern)
+    })
+}
+
+export function isPageExcluded(pageRelativePath: string, exclude: string[]) {
+  const isExcluded = picomatch(getPageExcludePatterns(exclude), { dot: true, posix: true })
+  while (pageRelativePath !== '.') {
+    if (isExcluded(pageRelativePath))
+      return true
+    pageRelativePath = posix.dirname(pageRelativePath)
   }
-  return count
+  return false
 }
 
 export function findPageDir(path: string, options: ResolvedOptions) {
-  return options.dirs.find((page) => {
+  if (!options.extensionsRE.test(path))
+    return
+
+  return options.dirs.findLast((page) => {
     const dirPath = slash(resolve(options.root, page.dir))
     const prefix = dirPath.endsWith('/')
       ? dirPath
       : `${dirPath}/`
-    return path.startsWith(prefix) && micromatch.isMatch(path.slice(prefix.length), getPagePattern(options, page))
-  })
-}
+    if (!path.startsWith(prefix))
+      return false
 
-export function isTarget(path: string, options: ResolvedOptions) {
-  return !!findPageDir(path, options) && !micromatch.isMatch(path, options.exclude) && options.extensionsRE.test(path)
+    const pageRelativePath = slash(relative(dirPath, path))
+    return !isPageExcluded(pageRelativePath, options.exclude)
+      && picomatch.isMatch(pageRelativePath, getPagePattern(options, page), { posix: true })
+  })
 }
 
 export function isDynamicRoute(routePath: string, nuxtStyle = false) {
@@ -87,15 +99,16 @@ export function resolveImportMode(
   return mode
 }
 
-export function invalidatePagesModule(server: ViteDevServer) {
-  const { moduleGraph } = server
-  const mods = moduleGraph.getModulesByFile(MODULE_ID_VIRTUAL)
-  if (mods) {
-    const seen = new Set<ModuleNode>()
-    mods.forEach((mod) => {
-      moduleGraph.invalidateModule(mod, seen)
-    })
-  }
+export async function invalidatePagesModule(environment: DevEnvironment, moduleIds: string[]) {
+  const { moduleGraph } = environment
+  // A request that is still loading has no module entry yet; create it so the invalidation also applies to that request.
+  await Promise.all(moduleIds.map(id => moduleGraph.ensureEntryFromUrl(id)))
+  const modules = moduleGraph.getModulesByFile(MODULE_ID_VIRTUAL)!
+
+  const invalidatedModules = new Set<EnvironmentModuleNode>()
+  modules.forEach((module) => {
+    moduleGraph.invalidateModule(module, invalidatedModules)
+  })
 }
 
 export function normalizeCase(str: string, caseSensitive: boolean) {
@@ -113,7 +126,37 @@ export function normalizeName(name: string, isDynamic: boolean, nuxtStyle = fals
     : name.replace(replaceDynamicRouteRE, '$1')
 }
 
-export function buildReactRoutePath(node: string, nuxtStyle = false): string | undefined {
+interface DirectoryRoute<T> {
+  path?: string
+  element?: string
+  children?: T[]
+}
+
+export function isEmptyRoutePath(path = '') {
+  return path === '' || path === '/'
+}
+
+function joinRoutePath(parentPath = '', childPath = '') {
+  return [parentPath, childPath].filter(path => path && path !== '/').join('/') || '/'
+}
+
+export function liftDirectoryRoutes<T extends DirectoryRoute<T>>(routes: T[]): T[] {
+  return routes.flatMap((route) => {
+    if (!route.children)
+      return [route]
+
+    route.children = liftDirectoryRoutes(route.children)
+    if (route.element)
+      return [route]
+
+    return route.children.map(child => ({
+      ...child,
+      path: joinRoutePath(route.path, child.path),
+    }))
+  })
+}
+
+export function buildReactRoutePath(node: string, caseSensitive: boolean, nuxtStyle = false): string | undefined {
   const isDynamic = isDynamicRoute(node, nuxtStyle)
   const isCatchAll = isCatchAllRoute(node, nuxtStyle)
   const normalizedName = normalizeName(node, isDynamic, nuxtStyle)
@@ -125,17 +168,18 @@ export function buildReactRoutePath(node: string, nuxtStyle = false): string | u
     return `:${normalizedName}`
   }
 
-  return `${normalizedName}`
+  return normalizeCase(normalizedName, caseSensitive)
 }
 
 // https://github.dev/remix-run/remix/blob/264e3f8884c5cafd8d06acc3e01153b376745b7c/packages/remix-dev/config/routesConvention.ts#L105
-export function buildReactRemixRoutePath(node: string): string | undefined {
+export function buildReactRemixRoutePath(node: string, caseSensitive: boolean): string | undefined {
   const escapeStart = '['
   const escapeEnd = ']'
   let result = ''
   let rawSegmentBuffer = ''
 
   let inEscapeSequence = 0
+  let inParam = false
   let skipSegment = false
   for (let i = 0; i < node.length; i++) {
     const char = node.charAt(i)
@@ -178,12 +222,13 @@ export function buildReactRemixRoutePath(node: string): string | undefined {
     }
 
     if (inEscapeSequence) {
-      result += char
+      result += normalizeCase(char, caseSensitive)
       continue
     }
 
     if (char === '/' || char === win32.sep || char === '.') {
-      if (rawSegmentBuffer === 'index' && result.endsWith('index'))
+      inParam = false
+      if (normalizeCase(rawSegmentBuffer, caseSensitive) === 'index' && result.endsWith('index'))
         result = result.replace(replaceIndexRE, '')
       else result += '/'
 
@@ -199,16 +244,19 @@ export function buildReactRemixRoutePath(node: string): string | undefined {
     rawSegmentBuffer += char
 
     if (char === '$') {
+      inParam = true
       result += typeof nextChar === 'undefined'
         ? '*'
         : ':'
       continue
     }
 
-    result += char
+    result += inParam
+      ? char
+      : normalizeCase(char, caseSensitive)
   }
 
-  if (rawSegmentBuffer === 'index' && result.endsWith('index'))
+  if (normalizeCase(rawSegmentBuffer, caseSensitive) === 'index' && result.endsWith('index'))
     result = result.replace(replaceIndexRE, '')
 
   return result || undefined

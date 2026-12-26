@@ -1,21 +1,99 @@
 import type { SFCBlock, SFCDescriptor } from '@vue/compiler-sfc'
 import type { CustomBlock, ParsedJSX, ResolvedOptions } from './types'
-import { readFile } from 'node:fs/promises'
+import { Buffer } from 'node:buffer'
+import fs from 'node:fs'
 
-// @ts-expect-error no type
-import extractComments from 'extract-comments'
-
-import JSON5 from 'json5'
-import { importModule } from 'local-pkg'
-import { parse as YAMLParser } from 'yaml'
+import { parseJSON5 } from 'confbox/json5'
+import { parseYAML } from 'confbox/yaml'
 import { debug } from './utils'
 
-const routeJSXReg = /^\s+(route)\s+/gm
+const routeJSXReg = /^\s*route\s+/
+const maxRouteJSONExpansion = 100
 
-let _compilerSfc: typeof import('@vue/compiler-sfc') | undefined
+function getRouteJSONSize(
+  value: unknown,
+  maxBytes: number,
+  ancestors = new WeakSet<object>(),
+  sizes = new WeakMap<object, number>(),
+): number {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean')
+    return Buffer.byteLength(JSON.stringify(value))
+  if (typeof value === 'number') {
+    if (Number.isFinite(value))
+      return Buffer.byteLength(JSON.stringify(value))
+    throw new TypeError('Route data numbers must be finite')
+  }
+  if (typeof value !== 'object')
+    throw new TypeError(`Route data does not support ${typeof value} values`)
+
+  const prototype = Object.getPrototypeOf(value)
+  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null)
+    throw new TypeError('Route data supports only arrays and plain objects')
+  if (ancestors.has(value))
+    throw new TypeError('Route data does not support circular aliases')
+
+  const cachedSize = sizes.get(value)
+  if (cachedSize !== undefined)
+    return cachedSize
+
+  ancestors.add(value)
+  let size = 2
+  let first = true
+  for (const [key, item] of Object.entries(value)) {
+    if (!first)
+      size++
+    first = false
+    if (!Array.isArray(value))
+      size += Buffer.byteLength(JSON.stringify(key)) + 1
+    size += getRouteJSONSize(item, maxBytes, ancestors, sizes)
+    if (size > maxBytes)
+      break
+  }
+  ancestors.delete(value)
+  sizes.set(value, size)
+  return size
+}
+
+function parseRouteYAML<T>(code: string): T | null {
+  const isEmptyDocument = code
+    .split(/\r\n|[\r\n]/)
+    .every(line => /^\s*(?:#.*)?$/.test(line))
+  if (isEmptyDocument)
+    return null
+
+  const value = parseYAML<T>(code)
+  const maxBytes = Buffer.byteLength(code) * maxRouteJSONExpansion
+  if (getRouteJSONSize(value, maxBytes) > maxBytes)
+    throw new TypeError(`Route YAML exceeds the ${maxRouteJSONExpansion}x JSON expansion limit`)
+  return value
+}
+
+function parseLeadingBlockComment(code: string): ParsedJSX[] {
+  if (!/^\s*\/\*/.test(code))
+    return []
+  const openIdx = code.indexOf('/*')
+  const closeIdx = code.indexOf('*/', openIdx + 2)
+  if (closeIdx < 0)
+    return []
+  const contentStart = code.startsWith('/**', openIdx)
+    ? openIdx + 3
+    : openIdx + 2
+  const rawValue = code.slice(contentStart, closeIdx)
+  const isDecorated = rawValue
+    .split('\n')
+    .some(line => /^[\t ]*\*[\t ]*route[\t ]*\r?$/.test(line))
+  const value = isDecorated
+    ? rawValue.replace(/^[\t ]*\*[\t ]?/gm, '')
+    : rawValue
+  return [
+    { value },
+  ]
+}
 
 export function parseJSX(code: string): ParsedJSX[] {
-  return extractComments(code).slice(0, 1).filter((comment: ParsedJSX) => routeJSXReg.test(comment.value) && comment.value.includes(':') && comment.loc.start.line === 1)
+  return parseLeadingBlockComment(code).filter(
+    c => routeJSXReg.test(c.value) && c.value.includes(':'),
+  )
 }
 
 export function parseYamlComment(code: ParsedJSX[], path: string): CustomBlock {
@@ -24,7 +102,7 @@ export function parseYamlComment(code: ParsedJSX[], path: string): CustomBlock {
     const v = value.replace(routeJSXReg, '')
     debug.routeBlock(`use ${v} parser`)
     try {
-      const yamlResult = YAMLParser(v)
+      const yamlResult = parseRouteYAML<Record<string, unknown>>(v)
 
       return {
         ...memo,
@@ -39,9 +117,7 @@ export function parseYamlComment(code: ParsedJSX[], path: string): CustomBlock {
 
 export async function parseSFC(code: string): Promise<SFCDescriptor> {
   try {
-    if (!_compilerSfc)
-      _compilerSfc = await importModule('@vue/compiler-sfc') as typeof import('@vue/compiler-sfc')
-    const { parse } = _compilerSfc
+    const { parse } = await import('@vue/compiler-sfc')
     return parse(code, {
       pad: 'space',
     }).descriptor
@@ -62,7 +138,9 @@ export function parseCustomBlock(block: SFCBlock, filePath: string, options: Res
 
   if (lang === 'json5') {
     try {
-      return JSON5.parse(block.content)
+      const value = parseJSON5(block.content)
+      getRouteJSONSize(value, Infinity)
+      return value
     }
     catch (err: any) {
       throw new Error(`Invalid JSON5 format of <${block.type}> content in ${filePath}\n${err.message}`)
@@ -70,7 +148,9 @@ export function parseCustomBlock(block: SFCBlock, filePath: string, options: Res
   }
   else if (lang === 'json') {
     try {
-      return JSON.parse(block.content)
+      const value = JSON.parse(block.content)
+      getRouteJSONSize(value, Infinity)
+      return value
     }
     catch (err: any) {
       throw new Error(`Invalid JSON format of <${block.type}> content in ${filePath}\n${err.message}`)
@@ -78,7 +158,7 @@ export function parseCustomBlock(block: SFCBlock, filePath: string, options: Res
   }
   else if (lang === 'yaml' || lang === 'yml') {
     try {
-      return YAMLParser(block.content) ?? {}
+      return parseRouteYAML(block.content)
     }
     catch (err: any) {
       throw new Error(`Invalid YAML format of <${block.type}> content in ${filePath}\n${err.message}`)
@@ -87,11 +167,9 @@ export function parseCustomBlock(block: SFCBlock, filePath: string, options: Res
 }
 
 export async function getRouteBlock(path: string, options: ResolvedOptions) {
-  const content = await readFile(path, 'utf8')
+  const content = fs.readFileSync(path, 'utf8')
 
-  const parsedSFC = content.includes('<route')
-    ? await parseSFC(content)
-    : undefined
+  const parsedSFC = await parseSFC(content)
   const blockStr = parsedSFC?.customBlocks.find(b => b.type === 'route')
 
   const parsedJSX = parseJSX(content)

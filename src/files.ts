@@ -1,16 +1,17 @@
 import type { PageOptions, ResolvedOptions } from './types'
-import { join } from 'node:path'
+import { join, relative, resolve } from 'node:path'
+import { slash } from '@antfu/utils'
+import picomatch from 'picomatch'
 import { globSync } from 'tinyglobby'
 
-import { TRAILING_SLASH_RE } from './constants'
-import { getPagePattern, slash } from './utils'
+import { getPageExcludePatterns, getPagePattern } from './utils'
 
 /**
  * Resolves the page dirs for its for its given globs
  */
-export function getPageDirs(PageOptions: PageOptions, root: string, exclude: string[]): PageOptions[] {
-  const dirs = globSync(slash(PageOptions.dir), {
-    ignore: exclude,
+export function getPageDirs(PageOptions: PageOptions, root: string): PageOptions[] {
+  const dirPattern = slash(relative(root, resolve(root, PageOptions.dir))) || '.'
+  const dirs = globSync(dirPattern, {
     onlyDirectories: true,
     dot: true,
     expandDirectories: false,
@@ -19,7 +20,7 @@ export function getPageDirs(PageOptions: PageOptions, root: string, exclude: str
 
   const pageDirs = dirs.map(dir => ({
     ...PageOptions,
-    dir: dir.replace(TRAILING_SLASH_RE, ''),
+    dir: dir.replace(/\/$/, ''),
   }))
 
   return pageDirs
@@ -29,11 +30,17 @@ export function getPageDirs(PageOptions: PageOptions, root: string, exclude: str
  * Resolves the files that are valid pages for the given context.
  */
 export function getPageFiles(path: string, options: ResolvedOptions, pageOptions?: PageOptions): string[] {
-  const files = globSync(getPagePattern(options, pageOptions), {
-    ignore: options.exclude,
+  const pagePattern = getPagePattern(options, pageOptions)
+  const isPage = picomatch(pagePattern, { posix: true })
+  const files = globSync(getPagePattern(options), {
+    ignore: getPageExcludePatterns(options.exclude),
     onlyFiles: true,
+    dot: true,
+    expandDirectories: false,
     cwd: path,
-  }).map(p => slash(join(path, p)))
+  })
+    .filter(p => isPage(p))
+    .map(p => slash(join(path, p)))
 
   return files
 }

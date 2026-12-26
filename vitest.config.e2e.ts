@@ -5,7 +5,7 @@ export default defineConfig({
     include: ['e2e/**/*.test.ts'],
     globals: true,
     pool: 'forks',
+    maxWorkers: 1,
     isolate: false,
-    fileParallelism: false,
   },
 })

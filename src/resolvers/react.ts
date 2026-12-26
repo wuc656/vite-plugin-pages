@@ -1,12 +1,13 @@
 import type { PageContext } from '../context'
 import type { Optional, PageResolver, ResolvedOptions } from '../types'
 
-import { LEADING_SLASH_RE } from '../constants'
 import { generateClientCode } from '../stringify'
 import {
   buildReactRemixRoutePath,
   buildReactRoutePath,
   countSlash,
+  isEmptyRoutePath,
+  liftDirectoryRoutes,
   normalizeCase,
 } from '../utils'
 
@@ -23,49 +24,22 @@ export interface ReactRoute extends Omit<Optional<ReactRouteBase, 'rawRoute' | '
   children?: ReactRoute[]
 }
 
-/**
- * Sort child routes so React Router matches in correct priority order.
- * React Router v6+ matches routes in array order (first-match-wins),
- * so more specific routes must come before less specific ones.
- *
- * Priority (lowest weight first):
- *   0 — index route  (path "/")
- *   1 — static route  (e.g. "about", "blog/today")
- *   2 — dynamic route (e.g. ":id")
- *   3 — catch-all     (path "*")
- */
-function sortReactRoutes(routes: ReactRouteBase[]): ReactRouteBase[] {
-  routes.sort((a, b) => {
-    const weight = (r: ReactRouteBase): number => {
-      const p = r.path ?? ''
-      if (p === '/')
-        return 0
-      if (p === '*')
-        return 3
-      if (p.startsWith(':'))
-        return 2
-      return 1
-    }
-    return weight(a) - weight(b)
-  })
-  for (const route of routes) {
-    if (route.children)
-      sortReactRoutes(route.children)
-  }
-  return routes
-}
-
 function prepareRoutes(
   routes: ReactRoute[],
   options: ResolvedOptions,
   parent?: ReactRoute,
 ) {
   for (const route of routes) {
+    const pathless = !route.path
     if (parent)
-      route.path = route.path?.replace(LEADING_SLASH_RE, '')
+      route.path = route.path?.replace(/^\//, '')
 
-    if (route.children)
+    if (route.children) {
+      const catchAll = route.children.find(child => child.path === '*')
+      if (!pathless && catchAll && !route.children.some(child => isEmptyRoutePath(child.path)))
+        route.children.push({ caseSensitive: catchAll.caseSensitive, path: '', element: catchAll.element })
       route.children = prepareRoutes(route.children, options, route)
+    }
 
     delete route.rawRoute
 
@@ -76,7 +50,7 @@ function prepareRoutes(
 }
 
 async function computeReactRoutes(ctx: PageContext): Promise<ReactRoute[]> {
-  const { routeStyle, caseSensitive, importPath } = ctx.options
+  const { routeStyle, caseSensitive } = ctx.options
   const nuxtStyle = routeStyle === 'nuxt'
 
   const pageRoutes = [
@@ -89,9 +63,7 @@ async function computeReactRoutes(ctx: PageContext): Promise<ReactRoute[]> {
 
   pageRoutes.forEach((page) => {
     const pathNodes = page.route.split('/')
-    const element = importPath === 'relative'
-      ? page.path.replace(ctx.root, '')
-      : page.path
+    const element = ctx.getImportPath(page.path)
     let parentRoutes = routes
 
     for (let i = 0; i < pathNodes.length; i++) {
@@ -113,9 +85,9 @@ async function computeReactRoutes(ctx: PageContext): Promise<ReactRoute[]> {
       }
       else if (!isIndexRoute) {
         if (routeStyle === 'remix')
-          route.path = buildReactRemixRoutePath(node)
+          route.path = buildReactRemixRoutePath(node, caseSensitive)
         else
-          route.path = buildReactRoutePath(node, nuxtStyle)
+          route.path = buildReactRoutePath(node, caseSensitive, nuxtStyle)
       }
 
       // Check parent exits
@@ -138,11 +110,8 @@ async function computeReactRoutes(ctx: PageContext): Promise<ReactRoute[]> {
     }
   })
 
-  // sort children so static routes come before dynamic/catch-all routes
-  sortReactRoutes(routes)
-
   // sort by dynamic routes
-  let finalRoutes = prepareRoutes(routes, ctx.options)
+  let finalRoutes = prepareRoutes(liftDirectoryRoutes(routes), ctx.options)
 
   finalRoutes = (await ctx.options.onRoutesGenerated?.(finalRoutes)) || finalRoutes
 
@@ -172,7 +141,7 @@ export function reactResolver(): PageResolver {
     },
     stringify: {
       component: path => `React.createElement(${path})`,
-      dynamicImport: path => `React.lazy(() => import("${path}"))`,
+      dynamicImport: path => `React.lazy(() => import(${JSON.stringify(path)}))`,
       final: code => `import React from "react";\n${code}`,
     },
   }
